@@ -27,12 +27,13 @@ import datetime
 import logging
 import re
 from typing import Dict, Final, List, Optional, Set, Tuple, Union, cast
-
+import socket
 import aioserial
+import time
 import serial
 
 from .htheatpump import HtHeatpump, VerifyAction
-from .htparams import HtParams, HtParamValueType
+from .htparams import HtParam, HtParams, HtParamValueType
 from .httimeprog import TimeProgEntry, TimeProgram
 from .protocol import (
     ALC_CMD,
@@ -83,6 +84,8 @@ _LOGGER: Final = logging.getLogger(__name__)
 class AioHtHeatpump(HtHeatpump):
     """Object which encapsulates the asynchronous communication with the Heliotherm heat pump.
 
+    :param url: The TCP URL (e.g., tcp://192.168.1.100:9999). Provide either device or url.
+    :type url: Optional[str]
     :param device: The serial device to attach to (e.g. :data:`/dev/ttyUSB0`).
     :type device: str
     :param baudrate: The baud rate to use for the serial device.
@@ -94,7 +97,7 @@ class AioHtHeatpump(HtHeatpump):
     :param stopbits: The number of stop bits to use.
     :type stopbits: float or int
     :param timeout: The read timeout value.
-        Default is :attr:`~htheatpump.htheatpump.HtHeatpump.DEFAULT_SERIAL_TIMEOUT`.
+        Default is :attr:`~htheatpump.htheatpump.HtHeatpump.DEFAULT_TIMEOUT`.
     :type timeout: None, float or int
     :param xonxoff: Software flow control enabled.
     :type xonxoff: bool
@@ -121,27 +124,37 @@ class AioHtHeatpump(HtHeatpump):
 
     Example::
 
-        hp = AioHtHeatpump("/dev/ttyUSB0", baudrate=9600)
-        try:
-            hp.open_connection()
-            await hp.login_async()
-            # query for the outdoor temperature
-            temp = await hp.get_param_async("Temp. Aussen")
-            print(temp)
-            # ...
-        finally:
-            await hp.logout_async()  # try to logout for an ordinary cancellation (if possible)
-            hp.close_connection()
+        # Serial
+        hp = AioHtHeatpump(device="/dev/ttyUSB0", baudrate=9600)
+        # TCP
+        hp = AioHtHeatpump(url="tcp://192.168.1.100:9999")
+
+        async def run():
+            try:
+                # open_connection is synchronous (prepares settings)
+                hp.open_connection()
+                # login_async establishes connection and logs in
+                await hp.login_async()
+                temp = await hp.get_param_async("Temp. Aussen")
+                print(temp)
+                # ...
+            finally:
+                # logout_async also closes the connection
+                await hp.logout_async()
+
     """
+
+    _ser: Optional[aioserial.AioSerial]
 
     def __init__(
         self,
-        device: str,
+        device: Optional[str] = None,  # Changed: Make optional
+        url: Optional[str] = None,    # Added: url parameter
         baudrate: int = 115200,
         bytesize: int = serial.EIGHTBITS,
         parity: str = serial.PARITY_NONE,
         stopbits: Union[float, int] = serial.STOPBITS_ONE,
-        timeout: Optional[Union[float, int]] = HtHeatpump.DEFAULT_SERIAL_TIMEOUT,
+        timeout: Optional[Union[float, int]] = HtHeatpump.DEFAULT_TIMEOUT,
         xonxoff: bool = True,
         rtscts: bool = False,
         write_timeout: Optional[Union[float, int]] = None,
@@ -156,7 +169,11 @@ class AioHtHeatpump(HtHeatpump):
     ) -> None:
         """Initialize the AioHtHeatpump class."""
 
+        if (device is None and url is None) or (device is not None and url is not None):
+            raise ValueError("Exactly one of 'device' or 'url' must be provided.")
+
         super().__init__(
+            url,
             device,
             baudrate,
             bytesize,
@@ -172,45 +189,288 @@ class AioHtHeatpump(HtHeatpump):
             verify_param_action,
             verify_param_error,
         )
-        # update the settings for later connection establishment
-        self._ser_settings.update(
-            {
-                "loop": loop,
-                "cancel_read_timeout": cancel_read_timeout,
-                "cancel_write_timeout": cancel_write_timeout,
-            }
-        )
+
+        # Async specific attributes
+        self._loop = loop  # Store loop, might be None initially
         self._lock = asyncio.Lock()
+        self._reader: Optional[asyncio.StreamReader] = None
+        self._writer: Optional[asyncio.StreamWriter] = None
+        # _ser (aioserial instance) is handled below
+
+        # Initialize settings if not present (parent class might not set them)
+        if not hasattr(self, "_ser_settings"):
+            self._ser_settings = None
+        if not hasattr(self, "_sock_settings"):
+            self._sock_settings = None
+
+        if device and self._ser_settings is None:
+            self._ser_settings = {
+                "port": device,
+                "baudrate": baudrate,
+                "bytesize": bytesize,
+                "parity": parity,
+                "stopbits": stopbits,
+                "timeout": timeout,
+                "xonxoff": xonxoff,
+                "rtscts": rtscts,
+                "write_timeout": write_timeout,
+                "dsrdtr": dsrdtr,
+                "inter_byte_timeout": inter_byte_timeout,
+                "exclusive": exclusive,
+            }
+
+        if url and self._sock_settings is None:
+            # Parse URL (e.g. tcp://192.168.1.100:9999)
+            _url = url
+            if _url.startswith("tcp://"):
+                _url = _url[6:]
+            host, port = _url.split(":")
+            self._sock_settings = {
+                "address": (host, int(port)),
+                "timeout": timeout,
+            }
+
+        # update the settings for later connection establishment
+        if self._ser_settings:
+            self._ser_settings.update(
+                {
+                    "loop": self._loop,
+                    "cancel_read_timeout": cancel_read_timeout,
+                    "cancel_write_timeout": cancel_write_timeout,
+                }
+            )
+        self._ser = None
+
+        # _sock_settings is populated by parent __init__ if url was provided
+
+    # --- Connection Management ---
 
     def open_connection(self) -> None:
         """Open the serial connection with the defined settings.
 
-        :raises IOError:
-            When the serial connection is already open.
-        :raises ValueError:
-            Will be raised when parameter are out of range, e.g. baudrate, bytesize.
-        :raises SerialException:
-            In case the device can not be found or can not be configured.
+        :raises IOError: If the connection objects indicate it's already open.
+        :raises RuntimeError: If neither serial nor TCP is configured.
         """
-        if self._ser:
-            raise IOError("serial connection already open")
-        # open the serial connection (must fit with the settings on the heat pump!)
-        self._ser = aioserial.AioSerial(**self._ser_settings)
-        _LOGGER.info(self._ser)  # log serial connection properties
+        if self.is_open:
+            raise IOError("connection objects indicate an open connection.")
+
+        # Reset async state variables
+        self._reader = None
+        self._writer = None
+        # Re-initialize aioserial instance if needed (settings might have changed)
+        if self._ser_settings:
+            if self._ser and self._ser.is_open:
+                self._ser.close()  # Close existing if open
+            # Ensure loop is available
+            if self._loop is None:
+                try:
+                    self._loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    self._loop = None
+            # Update loop in settings if it was None before
+            self._ser_settings["loop"] = self._loop
+            self._ser = aioserial.AioSerial(**self._ser_settings)
+            _LOGGER.info("prepared serial connection: %s", self._ser)
+        elif self._sock_settings:
+            _LOGGER.info("prepared TCP connection settings: %s", self._sock_settings)
+        else:
+            raise RuntimeError("neither serial nor socket settings are configured.")
+
+    async def connect_async(self) -> None:
+        """Establishes the asynchronous connection (Serial or TCP)."""
+        if self.is_open:
+            _LOGGER.debug("connection already open, skipping connect_async.")
+            return
+
+        if self._ser_settings:
+            if not self._ser:
+                raise RuntimeError("serial instance not prepared. Call open_connection first.")
+            if not self._ser.is_open:
+                try:
+                    # aioserial opens implicitly, but let's ensure it
+                    # A simple check or triggering an operation might be needed
+                    # Forcing open if possible, or relying on first IO
+                    # Let's try to trigger opening via a zero-byte read
+                    await self._ser.read_async(0)
+                    _LOGGER.info("serial connection confirmed open: %s", self._ser)
+                except (aioserial.SerialException, OSError) as e:
+                    _LOGGER.error("failed to open serial connection %s: %s", self._ser.port, e)
+                    raise IOError(f"failed to open serial connection {self._ser.port}: {e}") from e
+
+        elif self._sock_settings:
+            address = cast(Tuple[Optional[str], int], self._sock_settings["address"])
+            host, port = address
+            # Use timeout from settings, fallback to default
+            timeout = cast(Optional[float], self._sock_settings.get("timeout"))
+            if timeout is None:
+                timeout = self.DEFAULT_TIMEOUT
+
+            try:
+                _LOGGER.debug("attempting to open TCP connection to %s:%s with timeout %s", host, port, timeout)
+                self._reader, self._writer = await asyncio.wait_for(
+                    asyncio.open_connection(host, port),
+                    timeout=timeout
+                )
+                _LOGGER.info("TCP connection established successfully to %s:%s", host, port)
+            except asyncio.TimeoutError:
+                _LOGGER.error("TCP connection timed out to %s:%s", host, port)
+                raise IOError(f"TCP connection timed out to {host}:{port}") from None
+            except (socket.gaierror, ConnectionRefusedError, OSError) as e:
+                _LOGGER.error("TCP connection failed to %s:%s: %s", host, port, e)
+                # Close potentially partially opened streams on failure
+                if self._writer:
+                    self._writer.close()
+                    # await self._writer.wait_closed() # Might hang if connection failed badly
+                self._reader = None
+                self._writer = None
+                raise IOError(f"TCP connection failed to {host}:{port}: {e}") from e
+        else:
+            raise RuntimeError("neither serial nor socket settings are configured.")
+
+    async def close_connection_async(self) -> None:
+        """Close the established asynchronous connection."""
+        if self._ser_settings:
+            if self._ser and self._ser.is_open:
+                try:
+                    self._ser.close()
+                    _LOGGER.info("serial connection closed.")
+                except Exception as e:
+                    _LOGGER.warning("error closing serial connection: %s", e)
+                finally:
+                    self._ser = None  # Ensure instance is cleared
+                    await asyncio.sleep(0.1)  # Keep delay
+        elif self._sock_settings:
+            if self._writer:
+                try:
+                    if not self._writer.is_closing():
+                        self._writer.close()
+                        await self._writer.wait_closed()
+                        _LOGGER.info("TCP connection closed.")
+                    else:
+                        _LOGGER.debug("TCP writer already closing.")
+                except Exception as e:
+                    _LOGGER.warning("error closing TCP writer: %s", e)
+                finally:
+                    self._writer = None  # Ensure cleared
+                    self._reader = None  # Ensure cleared
+                    await asyncio.sleep(0.1)  # Keep delay
+
+        # Ensure state is reset even if already closed or error occurred
+        self._ser = None
+        self._reader = None
+        self._writer = None
+
+    def close_connection(self) -> None:
+        """Close the connection (Synchronous wrapper - Use with caution)."""
+        if self.is_open:
+            _LOGGER.warning("close_connection called synchronously on AioHtHeatpump. Use close_connection_async.")
+            # Try sync close for serial if possible
+            if self._ser and self._ser.is_open:
+                try:
+                    self._ser.close()
+                    time.sleep(0.1)
+                except Exception as e:
+                    _LOGGER.error("synchronous close of aioserial failed: %s", e)
+            elif self._writer:
+                _LOGGER.error("cannot synchronously close active async TCP connection. Use close_connection_async.")
+            # Reset state regardless
+            self._ser = None
+            self._reader = None
+            self._writer = None
+        else:
+            # Ensure state is reset if called when not open
+            self._ser = None
+            self._reader = None
+            self._writer = None
+
+    async def reconnect_async(self) -> None:
+        """Reconnect asynchronously (close, prepare, connect)."""
+        _LOGGER.info("attempting to reconnect...")
+        await self.close_connection_async()
+        # open_connection is sync and just prepares settings/instances
+        self.open_connection()
+        # connect_async actually establishes the connection
+        await self.connect_async()
+        _LOGGER.info("reconnection attempt finished.")
+
+    def reconnect(self) -> None:
+        """Synchronous reconnect wrapper (Not Recommended)."""
+        _LOGGER.warning("reconnect called synchronously on AioHtHeatpump. Use reconnect_async.")
+        raise NotImplementedError("synchronous reconnect is not supported. Use reconnect_async.")
+
+    @property
+    def is_open(self) -> bool:
+        """Return the state of the asynchronous connection."""
+        if self._ser_settings:
+            # Check aioserial instance and its state
+            return self._ser is not None and self._ser.is_open
+        elif self._sock_settings:
+            # Check if writer exists and is not closing/closed, and reader is not EOF
+            return (
+                self._writer is not None
+                and not self._writer.is_closing()
+                and self._reader is not None
+                and not self._reader.at_eof()
+            )
+        return False
+
+    # --- Communication Methods ---
 
     async def send_request_async(self, cmd: str) -> None:
-        """Send a request to the heat pump.
+        """Send a request asynchronously to the heat pump."""
+        if not self.is_open:
+            # Try to connect if not open? Or raise error? Raising is safer.
+            raise IOError("connection not open")
 
-        :param cmd: Command to send to the heat pump.
-        :type cmd: str
-        :raises IOError:
-            Will be raised when the serial connection is not open.
-        """
-        if not self._ser:
-            raise IOError("serial connection not open")
         req = create_request(cmd)
-        _LOGGER.debug("send request: [%s]", req)
-        await self._ser.write_async(req)
+        _LOGGER.debug("send async request: [%s]", req)
+
+        try:
+            if self._ser_settings:
+                if not self._ser:
+                    raise IOError("serial connection not initialized")
+                await self._ser.write_async(req)
+                # await self._ser.drain_async() # Usually not needed for serial
+            elif self._sock_settings:
+                if not self._writer:
+                    raise IOError("TCP connection not established")
+                self._writer.write(req)
+                await self._writer.drain()  # Ensure data is sent over TCP
+            else:
+                # This case should be prevented by __init__
+                raise RuntimeError("neither serial, nor socket settings are configured")
+        except (aioserial.SerialException, socket.error, OSError, BrokenPipeError) as e:
+            _LOGGER.error("Failed to send async request: %s", e)
+            # Connection likely broken, close it
+            await self.close_connection_async()
+            raise IOError(f"failed to send async request: {e}") from e
+
+    async def _socket_recvall_async(self, size: int) -> bytes:
+        """Receive exactly size bytes asynchronously from TCP socket."""
+        if not self._reader:
+            raise IOError("TCP connection not established or reader is missing")
+
+        # Use timeout from settings for the read operation
+        timeout = cast(Optional[float], self._sock_settings.get("timeout")) if self._sock_settings else None
+        if timeout is None:
+            timeout = self.DEFAULT_TIMEOUT
+
+        try:
+            data = await asyncio.wait_for(self._reader.readexactly(size), timeout=timeout)
+            return data
+        except asyncio.TimeoutError:
+            _LOGGER.error("socket read timed out waiting for %d bytes", size)
+            await self.close_connection_async()
+            raise IOError(f"socket read timed out waiting for {size} bytes") from None
+        except asyncio.IncompleteReadError as e:
+            _LOGGER.error("socket connection closed or broke during readexactly "
+                          "(expected %d, got %d)", size, len(e.partial))
+            await self.close_connection_async()
+            raise IOError("socket connection closed or broke during read") from e
+        except (socket.error, OSError) as e:
+            _LOGGER.error("socket error during readexactly: %s", e)
+            await self.close_connection_async()
+            raise IOError(f"socket error during read: {e}") from e
 
     async def read_response_async(self) -> str:
         """Read the response message from the heat pump.
@@ -246,84 +506,192 @@ class AioHtHeatpump(HtHeatpump):
             must be corrected (for the checksum computation) so that the received checksum fits with the computed
             one (e.g. for ``b"\\x02\\xfd\\xe0\\xd0\\x01\\x00"`` and ``b"\\x02\\xfd\\xe0\\xd0\\x02\\x00"``).
         """
-        if not self._ser:
-            raise IOError("serial connection not open")
-        # read the header of the response message
-        header = await self._ser.read_async(RESPONSE_HEADER_LEN)
-        if not header:
-            raise IOError("data stream broken during reading response header")
+        if not self.is_open:
+            raise IOError("connection not open")
+
+        # Determine read timeout
+        read_timeout: Optional[Union[float, int]] = None
+        if self._ser_settings:
+            read_timeout = self._ser.timeout if self._ser else self.DEFAULT_TIMEOUT
+        elif self._sock_settings:
+            read_timeout = cast(Optional[Union[float, int]], self._sock_settings.get("timeout", self.DEFAULT_TIMEOUT))
+        if read_timeout is None:
+            read_timeout = self.DEFAULT_TIMEOUT  # Ensure a value
+
+        # Read header
+        try:
+            if self._ser_settings:
+                if not self._ser:
+                    raise IOError("serial connection not initialized")
+                header = await asyncio.wait_for(self._ser.read_async(RESPONSE_HEADER_LEN), timeout=read_timeout)
+            elif self._sock_settings:
+                header = await self._socket_recvall_async(RESPONSE_HEADER_LEN)  # Uses internal timeout
+            else:
+                raise RuntimeError("neither serial, nor socket settings are configured.")
+        except (IOError, asyncio.TimeoutError, aioserial.SerialException, socket.error, OSError) as e:
+            _LOGGER.error("failed reading response header: %s", e)
+            await self.close_connection_async()
+            raise IOError(f"failed reading response header: {e}") from e
+
+        if not header or len(header) < RESPONSE_HEADER_LEN:
+            await self.close_connection_async()
+            raise IOError(f"data stream broken reading header (incomplete: {header!r})")
         elif header not in RESPONSE_HEADER:
-            raise IOError("invalid or unknown response header [{}]".format(header))
-        # read the length of the following payload
-        payload_len_r = await self._ser.read_async(1)
-        if not payload_len_r:
-            raise IOError("data stream broken during reading payload length")
-        payload_len = payload_len_r = payload_len_r[0]
-        # We don't know why, but for some messages (e.g. for the error message "ERR,INVALID IDX") the
-        # heat pump answers with a payload length of zero bytes. In order to also accept such responses
-        # we read until we will found the trailing "\r\n" at the end of the payload. The payload length
-        # itself will then be computed afterwards by counting the number of bytes of the payload.
-        if payload_len == 0:
-            _LOGGER.info(
-                "received response with a payload length of zero;"
-                " try to read until the occurrence of '\\r\\n' [header=%s]",
-                header,
-            )
-            payload = b""
-            while payload[-2:] != b"\r\n":
-                tmp = await self._ser.read_async(1)
-                if not tmp:
-                    raise IOError(
-                        "data stream broken during reading payload ending with '\\r\\n'"
-                    )
-                payload += tmp
-            # compute the payload length by counting the number of read bytes
-            payload_len = len(payload)
-        else:
-            # read the payload itself
-            payload = await self._ser.read_async(payload_len)
-            if not payload or len(payload) < payload_len:
-                raise IOError("data stream broken during reading payload")
-        # depending on the received header correct the payload length for the checksum computation,
-        #   so that the received checksum fits with the computed one
-        payload_len = RESPONSE_HEADER[header]["payload_len"](payload_len)
-        # read the checksum and verify the validity of the response
-        checksum = await self._ser.read_async(1)
-        if not checksum:
-            raise IOError("data stream broken during reading checksum")
-        checksum = checksum[0]
-        # compute the checksum over header, payload length and the payload itself (depending on the header)
-        comp_checksum = RESPONSE_HEADER[header]["checksum"](
-            header, payload_len, payload
+            _LOGGER.error("invalid or unknown response header received: %r", header)
+            await self.close_connection_async()
+            raise IOError(f"invalid or unknown response header [{header!r}]")
+
+        # Read payload length byte
+        try:
+            if self._ser_settings:
+                if not self._ser:
+                    raise IOError("serial connection not initialized")
+                payload_len_r_bytes = await asyncio.wait_for(self._ser.read_async(1), timeout=read_timeout)
+            else:  # Socket
+                payload_len_r_bytes = await self._socket_recvall_async(1)  # Uses internal timeout
+        except (IOError, asyncio.TimeoutError, aioserial.SerialException, socket.error, OSError) as e:
+            _LOGGER.error("failed reading payload length: %s", e)
+            await self.close_connection_async()
+            raise IOError(f"failed reading payload length: {e}") from e
+
+        if not payload_len_r_bytes:
+            await self.close_connection_async()
+            raise IOError("data stream broken reading payload length (empty byte)")
+
+        payload_len_r = payload_len_r_bytes[0]
+        # payload_len will be corrected later for checksum
+
+        # Read payload
+        payload: bytes
+        actual_payload_len: int
+
+        try:
+            if payload_len_r == 0:
+                _LOGGER.info("received response with a payload length zero; reading until '\\r\\n' [header=%r]", header)
+                payload = b""
+                # Use a loop with dynamic remaining timeout for each byte read
+                loop_start_time = asyncio.get_running_loop().time()
+                while payload[-2:] != b"\r\n":
+                    # Check overall timeout for this loop
+                    elapsed = asyncio.get_running_loop().time() - loop_start_time
+                    remaining_timeout = read_timeout - elapsed
+                    if remaining_timeout <= 0:
+                        raise asyncio.TimeoutError("overall timeout while reading payload ending with '\\r\\n'")
+
+                    try:
+                        if self._ser_settings:
+                            if not self._ser:
+                                raise IOError("serial connection not initialized")
+                            tmp = await asyncio.wait_for(self._ser.read_async(1), timeout=remaining_timeout)
+                        else:  # Socket
+                            tmp = await asyncio.wait_for(self._socket_recvall_async(1), timeout=remaining_timeout)
+
+                        if not tmp:
+                            raise IOError("data stream broken (received empty byte)")
+                        payload += tmp
+                    except asyncio.TimeoutError:
+                        raise asyncio.TimeoutError(
+                            "overall timeout while reading payload ending with '\\r\\n'"
+                        ) from None
+                    except (IOError, aioserial.SerialException, socket.error, OSError) as e:
+                        raise IOError(f"failed reading payload chunk (len=0): {e}") from e
+
+                actual_payload_len = len(payload)
+            else:
+                # Read payload_len_r bytes
+                if self._ser_settings:
+                    if not self._ser:
+                        raise IOError("serial connection not initialized")
+                    payload = await asyncio.wait_for(self._ser.read_async(payload_len_r), timeout=read_timeout)
+                else:  # Socket
+                    payload = await self._socket_recvall_async(payload_len_r)  # Uses internal timeout
+
+                if not payload or len(payload) < payload_len_r:
+                    raise IOError("data stream broken reading payload")
+                actual_payload_len = len(payload)
+
+        except (IOError, asyncio.TimeoutError, aioserial.SerialException, socket.error, OSError) as e:
+            _LOGGER.error("failed reading payload: %s", e)
+            await self.close_connection_async()
+            raise IOError(f"failed reading payload: {e}") from e
+
+        # Correct payload length for checksum computation based on header
+        # Call the function to get the corrected length value
+        #   (for a reported payload length of zero use the actual length of the received payload)
+        corrected_payload_len_val = RESPONSE_HEADER[header]["payload_len"](
+            actual_payload_len if payload_len_r == 0 else payload_len_r
         )
-        if checksum != comp_checksum:
-            raise IOError(
-                "invalid checksum [{}] of response "
-                "[header={}, payload_len={:d}({:d}), payload={}, checksum={}]".format(
-                    hex(checksum),
-                    header,
-                    payload_len,
-                    payload_len_r,
-                    payload,
-                    hex(comp_checksum),
-                )
+        if not 0 <= corrected_payload_len_val <= 255:
+            error_msg = (
+                f"invalid payload length [{corrected_payload_len_val}] of response "
+                f"[header={header!r}, payload_len_r={payload_len_r}, actual={actual_payload_len}]"
             )
-        # debug log of the received response
-        _LOGGER.debug(
-            "received response: %s",
-            header + bytes([payload_len]) + payload + bytes([checksum]),
+            _LOGGER.error(error_msg)
+            await self.close_connection_async()
+            raise IOError(error_msg)
+
+        # Read checksum byte
+        try:
+            if self._ser_settings:
+                if not self._ser:
+                    raise IOError("serial connection not initialized")
+                checksum_bytes = await asyncio.wait_for(self._ser.read_async(1), timeout=read_timeout)
+            else:  # Socket
+                checksum_bytes = await self._socket_recvall_async(1)  # Uses internal timeout
+        except (IOError, asyncio.TimeoutError, aioserial.SerialException, socket.error, OSError) as e:
+            _LOGGER.error("failed reading checksum: %s", e)
+            await self.close_connection_async()
+            raise IOError(f"failed reading checksum: {e}") from e
+
+        if not checksum_bytes:
+            await self.close_connection_async()
+            raise IOError("data stream broken reading checksum (empty byte)")
+        checksum = checksum_bytes[0]
+
+        # Compute and verify checksum
+        # Call the function to get the computed checksum value
+        comp_checksum_val = RESPONSE_HEADER[header]["checksum"](
+            header, corrected_payload_len_val, payload
         )
-        _LOGGER.debug("  header = %s", header)
-        _LOGGER.debug("  payload length = %d(%d)", payload_len, payload_len_r)
-        _LOGGER.debug("  payload = %s", payload)
-        _LOGGER.debug("  checksum = %s", hex(checksum))
-        # extract the relevant data from the payload (without header '~' and trailer ';\r\n')
-        m = re.match(r"^~([^;]*);\r\n$", payload.decode("ascii"))
-        if not m:
-            raise IOError(
-                "failed to extract response data from payload [{}]".format(payload)
+
+        # Compare the integer checksum values
+        if checksum != comp_checksum_val:
+            # Use the calculated values in the error message
+            error_msg = (
+                f"invalid checksum [{checksum:#04x}] of response "
+                f"[header={header!r}, payload_len={corrected_payload_len_val}(orig={payload_len_r}), "
+                f"payload={payload!r}, expected_checksum={comp_checksum_val:#04x}]"
             )
-        return m.group(1)
+            _LOGGER.error(error_msg)
+            await self.close_connection_async()
+            raise IOError(error_msg)
+
+        # Debug log
+        _LOGGER.debug("received async response raw: %s", header + payload_len_r_bytes + payload + checksum_bytes)
+        _LOGGER.debug("  header = %r", header)
+        # Use the calculated value in the debug log
+        _LOGGER.debug("  payload length = %d (orig=%d, actual=%d)",
+                      corrected_payload_len_val, payload_len_r, actual_payload_len)
+        _LOGGER.debug("  payload = %r", payload)
+        _LOGGER.debug("  checksum = %#04x", checksum)
+
+        # Extract data
+        try:
+            decoded_payload = payload.decode("ascii")
+            m = re.match(r"^~([^;]*);\r\n$", decoded_payload)
+            if not m:
+                raise IOError(f"failed to extract response data from payload [{payload!r}]")
+            return m.group(1)
+        except UnicodeDecodeError as e:
+            _LOGGER.error("failed to decode payload as ASCII: %s [%r]", e, payload)
+            await self.close_connection_async()
+            raise IOError(f"failed to decode payload as ASCII: {e} [{payload!r}]") from e
+        except IOError as e:
+            _LOGGER.error("error extracting data: %s", e)
+            await self.close_connection_async()
+            raise e  # Re-raise the extraction error
+
+    # --- Async API Methods ---
 
     async def login_async(
         self,
@@ -347,53 +715,65 @@ class AioHtHeatpump(HtHeatpump):
             response (e.g. broken data stream, invalid checksum).
         """
         async with self._lock:
-            # we try to login the heat pump for several times
+            # Ensure connection is established before login attempt
+            await self.connect_async()  # Ensures connection is open
+
             success = False
             retry = 0
             while not success and retry <= max_retries:
-                # send LOGIN request to the heat pump
-                await self.send_request_async(LOGIN_CMD)
-                # ... and wait for the response
                 try:
+                    await self.send_request_async(LOGIN_CMD)
                     resp = await self.read_response_async()
                     m = re.match(LOGIN_RESP, resp)
                     if not m:
-                        raise IOError(
-                            "invalid response for LOGIN command [{!r}]".format(resp)
-                        )
-                    else:
-                        success = True
+                        raise IOError(f"invalid response for LOGIN command [{resp!r}]")
+                    success = True
                 except Exception as ex:
                     retry += 1
                     _LOGGER.warning("login try #%d failed: %s", retry, ex)
-                    # try a reconnect, maybe this will help ;-)
-                    self.reconnect()
+                    if retry <= max_retries:
+                        _LOGGER.info("attempting reconnect after failed login...")
+                        try:
+                            await self.reconnect_async()
+                        except Exception as recon_ex:
+                            _LOGGER.error("reconnect failed: %s", recon_ex)
+                            break  # Stop retrying if reconnect fails
+                        await asyncio.sleep(0.2 * retry)  # Slight backoff
+
             if not success:
                 _LOGGER.error("login failed after %d try/tries", retry)
-                raise IOError("login failed after {:d} try/tries".format(retry))
-            _LOGGER.info("login successfully")
-            # perform a limits update of all parameters (if desired)
+                await self.close_connection_async()  # Ensure closed on final failure
+                raise IOError(f"login failed after {retry} try/tries")
+
+            _LOGGER.info("login successful")
             if update_param_limits:
                 await self.update_param_limits_async()
 
     async def logout_async(self) -> None:
-        """Log out from the heat pump session."""
+        """Log out from the heat pump session asynchronously and close connection."""
+        if not self.is_open:
+            _LOGGER.info("connection already closed, skipping logout.")
+            return
+
+        # Use lock to prevent concurrent operations during logout/close
         async with self._lock:
+            # Check again inside lock
+            if not self.is_open:
+                _LOGGER.info("connection closed before logout could proceed.")
+                return
             try:
-                # send LOGOUT request to the heat pump
                 await self.send_request_async(LOGOUT_CMD)
-                # ... and wait for the response
                 resp = await self.read_response_async()
                 m = re.match(LOGOUT_RESP, resp)
                 if not m:
-                    raise IOError(
-                        "invalid response for LOGOUT command [{!r}]".format(resp)
-                    )
-                _LOGGER.info("logout successfully")
+                    _LOGGER.warning(f"invalid response for LOGOUT command [{resp!r}]")
+                else:
+                    _LOGGER.info("logout successful")
             except Exception as ex:
-                # just a warning, because it's possible that we can continue without any further problems
-                _LOGGER.warning("logout failed: %s", ex)
-                # raise  # logout_async() should not fail!
+                _LOGGER.warning("logout command failed: %s", ex)
+            finally:
+                # Always close the connection after attempting logout
+                await self.close_connection_async()
 
     async def get_serial_number_async(self) -> int:
         """Query for the manufacturer's serial number of the heat pump.
@@ -769,7 +1149,7 @@ class AioHtHeatpump(HtHeatpump):
             assert (
                 name in HtParams
             ), "parameter definition for parameter {!r} not found".format(name)
-            param = HtParams[name]  # type: ignore
+            param: HtParam = HtParams[name]  # type: ignore
             # send command to the heat pump
             await self.send_request_async(param.cmd())
             # ... and wait for the response
@@ -896,7 +1276,7 @@ class AioHtHeatpump(HtHeatpump):
                 raise KeyError(
                     "parameter definition for parameter {!r} not found".format(name)
                 )
-            param = HtParams[name]  # type: ignore
+            param: HtParam = HtParams[name]  # type: ignore
             # check the passed value against the defined limits (if desired)
             if not ignore_limits and not param.in_limits(val):
                 raise ValueError(
@@ -905,8 +1285,8 @@ class AioHtHeatpump(HtHeatpump):
                     )
                 )
             # send command to the heat pump
-            val = param.to_str(val)
-            await self.send_request_async("{},VAL={}".format(param.cmd(), val))
+            val_str = param.to_str(val)
+            await self.send_request_async("{},VAL={}".format(param.cmd(), val_str))
             # ... and wait for the response
             try:
                 resp = await self.read_response_async()
@@ -922,7 +1302,24 @@ class AioHtHeatpump(HtHeatpump):
     async def overwrite_param_async(
         self, name: str, val: Optional[HtParamValueType], ignore_limits: bool = False
     ) -> HtParamValueType:
-        """TODO doc
+        """Overwrite the value of a specific parameter of the heat pump.
+
+        :param name: The parameter name, e.g. :data:`"Betriebsart"`.
+        :type name: str
+        :param val: The value to overwrite with, or :const:`None` to clear.
+        :type val: bool, int, float or None
+        :param ignore_limits: Indicates if the parameter limits should be ignored or not.
+        :type ignore_limits: bool
+        :returns: Returned value of the parameter overwrite request.
+        :rtype: ``bool``, ``int`` or ``float``
+        :raises KeyError:
+            Will be raised when the parameter definition for the passed parameter is not found.
+        :raises ValueError:
+            Will be raised if the passed value is beyond the parameter limits and argument :attr:`ignore_limits`
+            is set to :const:`False`.
+        :raises IOError:
+            Will be raised when the serial connection is not open or received an incomplete/invalid
+            response (e.g. broken data stream, invalid checksum).
         """
         async with self._lock:
             # find the corresponding definition for the parameter
@@ -930,7 +1327,7 @@ class AioHtHeatpump(HtHeatpump):
                 raise KeyError(
                     "parameter definition for parameter {!r} not found".format(name)
                 )
-            param = HtParams[name]  # type: ignore
+            param: HtParam = HtParams[name]  # type: ignore
             # check the passed value against the defined limits (if desired)
             if not ignore_limits and not param.in_limits(val):
                 raise ValueError(
@@ -942,8 +1339,8 @@ class AioHtHeatpump(HtHeatpump):
             if val is None:
                 await self.send_request_async("{},ORF=0".format(param.cmd()))
             else:
-                val = param.to_str(val)
-                await self.send_request_async("{},ORV={},ORF=1".format(param.cmd(), val))
+                val_str = param.to_str(val)
+                await self.send_request_async("{},ORV={},ORF=1".format(param.cmd(), val_str))
             # ... and wait for the response
             try:
                 resp = await self.read_response_async()
@@ -1048,7 +1445,7 @@ class AioHtHeatpump(HtHeatpump):
                     raise KeyError(
                         "parameter definition for parameter {!r} not found".format(name)
                     )
-                param = HtParams[name]  # type: ignore
+                param: HtParam = HtParams[name]  # type: ignore
                 if param.dp_type != "MP":
                     raise ValueError(
                         "invalid parameter {!r}; only parameters representing a 'MP' data point are allowed".format(
